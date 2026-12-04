@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""FIRST NOTE — Badge Presentation Sprint.
+"""FIRST NOTE — Badge Presentation Sprint (rewritten renderer).
 
-Renders the entrant's Detail Passport card as one image:
-the FIRST NOTE stamp, the name, the Prelude Pass number and the
-personal 8-note melody, framed like a profile page section.
+Renders the entrant's Detail Passport card as a single 1024x1024 PNG:
+a gold FIRST NOTE stamp, the name, the Prelude Pass number and the
+personal eight-note melody, framed like a profile page section.
 
-The program writes a single 1024x1024 PNG to /output/entry.png
-(or $MAKEFUN_OUTPUT_DIR/entry.png when that is set). It is fully
-deterministic: no network, no clock, no randomness.
+The program is fully deterministic (no network, no clock, no random
+numbers) and writes /output/entry.png, or $MAKEFUN_OUTPUT_DIR/entry.png
+when that variable is set.
+
+Structure: a palette + font registry up top, small geometry helpers in
+the middle, and a PassportCard class that paints the card one section
+at a time — frame, header, profile row, seal, melody staff, footer —
+in that fixed order.
 """
 
 import math
@@ -15,44 +20,59 @@ import os
 
 from PIL import Image, ImageDraw, ImageFont
 
-W = H = 1024
+SIDE = 1024
 
-NAVY = (12, 27, 46)
-PANEL = (18, 38, 63)
-PANEL_LINE = (38, 66, 100)
-GOLD = (212, 175, 55)
-GOLD_BRIGHT = (232, 199, 102)
-GOLD_DIM = (160, 128, 54)
-WHITE = (245, 241, 230)
-MUTED = (143, 163, 184)
-INK = (10, 20, 34)
+PALETTE = {
+    "navy": (12, 27, 46),
+    "panel": (18, 38, 63),
+    "panel_line": (38, 66, 100),
+    "gold": (212, 175, 55),
+    "gold_bright": (232, 199, 102),
+    "gold_dim": (160, 128, 54),
+    "white": (245, 241, 230),
+    "muted": (143, 163, 184),
+    "ink": (10, 20, 34),
+}
 
-FONT_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-FONT_REG = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
-FONT_SERIF = "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"
+FONT_FILES = {
+    "bold": "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "regular": "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "serif": "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
+}
+
+MELODY = (("C", 0), ("E", 2), ("G", 4), ("A", 5),
+          ("G", 4), ("E", 2), ("D", 1), ("C", 0))
+
+_font_cache = {}
 
 
-def font(path, size):
-    try:
-        return ImageFont.truetype(path, size)
-    except Exception:
-        return ImageFont.load_default()
+def load_font(kind, size):
+    """Cached truetype lookup; falls back to Pillow's default bitmap font."""
+    key = (kind, size)
+    if key not in _font_cache:
+        try:
+            _font_cache[key] = ImageFont.truetype(FONT_FILES[kind], size)
+        except Exception:
+            _font_cache[key] = ImageFont.load_default()
+    return _font_cache[key]
 
 
-def text_size(draw, text, fnt):
+def measure(draw, text, fnt):
+    """Width/height of text as Pillow's textbbox reports it."""
     box = draw.textbbox((0, 0), text, font=fnt)
     return box[2] - box[0], box[3] - box[1]
 
 
-def draw_spaced(draw, cx, y, text, fnt, fill, spacing=6):
-    """Draw text centered on cx with letter spacing."""
-    widths = []
-    total = 0
-    for ch in text:
-        w, _ = text_size(draw, ch, fnt)
-        widths.append(w)
-        total += w
-    total += spacing * (len(text) - 1)
+def polar(cx, cy, radius, angle_deg):
+    """Point on a circle at the given angle (degrees, 0 = east)."""
+    ang = math.radians(angle_deg)
+    return cx + radius * math.cos(ang), cy + radius * math.sin(ang)
+
+
+def draw_spaced_text(draw, cx, y, text, fnt, fill, spacing=6):
+    """Text centred on cx with fixed extra space between letters."""
+    widths = [measure(draw, ch, fnt)[0] for ch in text]
+    total = sum(widths) + spacing * (len(text) - 1)
     x = cx - total / 2
     for ch, w in zip(text, widths):
         draw.text((x, y), ch, font=fnt, fill=fill)
@@ -60,144 +80,143 @@ def draw_spaced(draw, cx, y, text, fnt, fill, spacing=6):
     return total
 
 
-def draw_ring_text(base, cx, cy, radius, text, fnt, fill, start_deg=-90,
-                   clockwise=True):
-    """Draw characters along a circle, each rotated tangentially."""
-    n = len(text)
-    step = 360.0 / n  # exactly one revolution, no overlap
-    for i, ch in enumerate(text):
-        ang = math.radians(start_deg + (i * step if clockwise else -i * step))
-        x = cx + radius * math.cos(ang)
-        y = cy + radius * math.sin(ang)
-        tmp = Image.new("RGBA", (120, 120), (0, 0, 0, 0))
-        td = ImageDraw.Draw(tmp)
-        w, h = text_size(td, ch, fnt)
+def draw_circular_text(layer, cx, cy, radius, text, fnt, fill):
+    """Characters along one full circle, each rotated tangentially."""
+    count = len(text)
+    step = 360.0 / count
+    angles = [-90 + k * step for k in range(count)]
+    for ch, deg in zip(text, angles):
+        x, y = polar(cx, cy, radius, deg)
+        tile = Image.new("RGBA", (120, 120), (0, 0, 0, 0))
+        td = ImageDraw.Draw(tile)
+        w, h = measure(td, ch, fnt)
         td.text(((120 - w) / 2, (120 - h) / 2), ch, font=fnt, fill=fill)
-        deg = math.degrees(ang) + 90
-        tmp = tmp.rotate(-deg if clockwise else deg, resample=Image.BICUBIC,
-                         center=(60, 60))
-        base.alpha_composite(tmp, (int(x - 60), int(y - 60)))
+        tile = tile.rotate(-(deg + 90), resample=Image.BICUBIC,
+                           center=(60, 60))
+        layer.alpha_composite(tile, (int(x - 60), int(y - 60)))
 
 
-def draw_seal(draw, base, cx, cy, r):
-    """The FIRST NOTE stamp: double gold ring, ring text, big note."""
-    # Outer double ring.
-    draw.ellipse([cx - r, cy - r, cx + r, cy + r], outline=GOLD, width=7)
-    draw.ellipse([cx - r + 16, cy - r + 16, cx + r - 16, cy + r - 16],
-                 outline=GOLD_DIM, width=2)
-    # Ring text: one clean revolution, clear of the center words.
-    f_ring = font(FONT_BOLD, 26)
-    draw_ring_text(base, cx, cy, r - 34, "★ FIRST NOTE ★ SOUNDCHECK ★",
-                   f_ring, GOLD_BRIGHT)
-    # Center: big eighth-note glyph, then the words.
-    f_note = font(FONT_BOLD, 150)
-    nw, nh = text_size(draw, "♪", f_note)
-    draw.text((cx - nw / 2, cy - 118), "♪", font=f_note, fill=GOLD)
-    f_word = font(FONT_SERIF, 40)
-    ww, _ = text_size(draw, "FIRST NOTE", f_word)
-    draw.text((cx - ww / 2, cy + 28), "FIRST NOTE", font=f_word,
-              fill=GOLD_BRIGHT)
-    f_sub = font(FONT_BOLD, 24)
-    sw, _ = text_size(draw, "PRELUDE", f_sub)
-    draw_spaced(draw, cx, cy + 96, "PRELUDE", f_sub, MUTED, spacing=10)
+class PassportCard:
+    """Paints the Detail Passport card onto an RGBA canvas."""
 
+    def __init__(self):
+        img = Image.new("RGB", (SIDE, SIDE), PALETTE["navy"])
+        self.base = img.convert("RGBA")
+        self.draw = ImageDraw.Draw(self.base)
 
-def draw_staff(draw, x0, x1, y_top, step_h, notes):
-    """Five-line staff with eight notes; notes are (name, step) pairs."""
-    line_gap = 13
-    for i in range(5):
-        y = y_top + i * line_gap
-        draw.line([x0, y, x1, y], fill=MUTED, width=2)
-    n = len(notes)
-    slot = (x1 - x0) / n
-    f_name = font(FONT_BOLD, 22)
-    for i, (name, step) in enumerate(notes):
-        nx = x0 + slot * i + slot / 2
-        ny = y_top + 4 * line_gap - step * (line_gap / 2)
-        # Note head: tilted filled ellipse.
-        draw.ellipse([nx - 11, ny - 8, nx + 11, ny + 8], fill=GOLD_BRIGHT)
-        # Stem up.
-        draw.line([nx + 10, ny - 4, nx + 10, ny - 58], fill=GOLD_BRIGHT,
-                  width=4)
-        # Beam joining notes in pairs.
-        if i % 2 == 0 and i + 1 < n:
-            nx2 = x0 + slot * (i + 1) + slot / 2
-            draw.line([nx + 10, ny - 58, nx2 + 10,
-                       y_top + 4 * line_gap - notes[i + 1][1] * (line_gap / 2) - 58],
-                      fill=GOLD_BRIGHT, width=7)
-        # Note name beneath the staff.
-        nw, _ = text_size(draw, name, f_name)
-        draw.text((nx - nw / 2, y_top + 4 * line_gap + 18), name,
-                  font=f_name, fill=WHITE)
+    def frame(self):
+        d = self.draw
+        d.rectangle([26, 26, SIDE - 26, SIDE - 26],
+                    outline=PALETTE["gold"], width=4)
+        d.rectangle([38, 38, SIDE - 38, SIDE - 38],
+                    outline=PALETTE["gold_dim"], width=1)
 
+    def header(self):
+        d = self.draw
+        draw_spaced_text(d, SIDE / 2, 62, "SYMPHONY  ·  PRELUDE",
+                         load_font("bold", 26), PALETTE["gold"], spacing=8)
+        title_font = load_font("serif", 58)
+        tw, _ = measure(d, "DETAIL PASSPORT", title_font)
+        d.text(((SIDE - tw) / 2, 100), "DETAIL PASSPORT",
+               font=title_font, fill=PALETTE["white"])
+        d.line([90, 178, SIDE - 90, 178], fill=PALETTE["gold_dim"], width=2)
 
-def build():
-    img = Image.new("RGB", (W, H), NAVY)
-    base = img.convert("RGBA")
-    draw = ImageDraw.Draw(base)
+    def profile(self):
+        d = self.draw
+        ax, ay, ar = 150, 246, 52
+        d.ellipse([ax - ar, ay - ar, ax + ar, ay + ar],
+                  fill=PALETTE["panel"], outline=PALETTE["gold"], width=4)
+        initial_font = load_font("serif", 62)
+        iw, ih = measure(d, "K", initial_font)
+        d.text((ax - iw / 2, ay - ih / 2 - 6), "K",
+               font=initial_font, fill=PALETTE["gold_bright"])
+        label_font = load_font("bold", 20)
+        d.text((228, 202), "NAME", font=label_font, fill=PALETTE["gold"])
+        d.text((228, 226), "kalamaenaja", font=load_font("bold", 58),
+               fill=PALETTE["white"])
+        d.text((228, 292), "PASS", font=label_font, fill=PALETTE["gold"])
+        d.text((228, 314), "Prelude Pass  № 042",
+               font=load_font("bold", 34), fill=PALETTE["gold_bright"])
 
-    # Gold double frame.
-    draw.rectangle([26, 26, W - 26, H - 26], outline=GOLD, width=4)
-    draw.rectangle([38, 38, W - 38, H - 38], outline=GOLD_DIM, width=1)
+    def seal(self):
+        """The FIRST NOTE stamp, painted on its own layer, tilted -8°."""
+        layer = Image.new("RGBA", (440, 440), (0, 0, 0, 0))
+        sd = ImageDraw.Draw(layer)
+        cx = cy = 220
+        r = 200
+        sd.ellipse([cx - r, cy - r, cx + r, cy + r],
+                   outline=PALETTE["gold"], width=7)
+        sd.ellipse([cx - r + 16, cy - r + 16, cx + r - 16, cy + r - 16],
+                   outline=PALETTE["gold_dim"], width=2)
+        draw_circular_text(layer, cx, cy, r - 34,
+                           "★ FIRST NOTE ★ SOUNDCHECK ★",
+                           load_font("bold", 26), PALETTE["gold_bright"])
+        note_font = load_font("bold", 150)
+        nw, _ = measure(sd, "♪", note_font)
+        sd.text((cx - nw / 2, cy - 118), "♪", font=note_font,
+                fill=PALETTE["gold"])
+        word_font = load_font("serif", 40)
+        ww, _ = measure(sd, "FIRST NOTE", word_font)
+        sd.text((cx - ww / 2, cy + 28), "FIRST NOTE", font=word_font,
+                fill=PALETTE["gold_bright"])
+        draw_spaced_text(sd, cx, cy + 96, "PRELUDE",
+                         load_font("bold", 24), PALETTE["muted"], spacing=10)
+        layer = layer.rotate(-8, resample=Image.BICUBIC, expand=False)
+        self.base.alpha_composite(layer, (292, 340))
 
-    # Header.
-    f_top = font(FONT_BOLD, 26)
-    draw_spaced(draw, W / 2, 62, "SYMPHONY  ·  PRELUDE", f_top, GOLD,
-                spacing=8)
-    f_title = font(FONT_SERIF, 58)
-    tw, _ = text_size(draw, "DETAIL PASSPORT", f_title)
-    draw.text(((W - tw) / 2, 100), "DETAIL PASSPORT", font=f_title,
-              fill=WHITE)
-    draw.line([90, 178, W - 90, 178], fill=GOLD_DIM, width=2)
+    def melody(self):
+        d = self.draw
+        d.text((90, 796), "MELODY", font=load_font("bold", 20),
+               fill=PALETTE["gold"])
+        d.text((190, 792), "My 8-note melody", font=load_font("bold", 26),
+               fill=PALETTE["white"])
+        x0, x1, y_top = 90, SIDE - 90, 836
+        gap = 13
+        for i in range(5):
+            y = y_top + i * gap
+            d.line([x0, y, x1, y], fill=PALETTE["muted"], width=2)
+        slot = (x1 - x0) / len(MELODY)
+        positions = []
+        for i, (name, step) in enumerate(MELODY):
+            nx = x0 + slot * i + slot / 2
+            ny = y_top + 4 * gap - step * (gap / 2)
+            positions.append((nx, ny))
+        name_font = load_font("bold", 22)
+        for i, ((name, _step), (nx, ny)) in enumerate(
+                zip(MELODY, positions)):
+            d.ellipse([nx - 11, ny - 8, nx + 11, ny + 8],
+                      fill=PALETTE["gold_bright"])
+            d.line([nx + 10, ny - 4, nx + 10, ny - 58],
+                   fill=PALETTE["gold_bright"], width=4)
+            if i % 2 == 0 and i + 1 < len(MELODY):
+                nx2, ny2 = positions[i + 1]
+                d.line([nx + 10, ny - 58, nx2 + 10, ny2 - 58],
+                       fill=PALETTE["gold_bright"], width=7)
+            nw, _ = measure(d, name, name_font)
+            d.text((nx - nw / 2, y_top + 4 * gap + 18), name,
+                   font=name_font, fill=PALETTE["white"])
 
-    # Profile row: avatar + name + pass number.
-    ax, ay, ar = 150, 246, 52
-    draw.ellipse([ax - ar, ay - ar, ax + ar, ay + ar], fill=PANEL,
-                 outline=GOLD, width=4)
-    f_init = font(FONT_SERIF, 62)
-    iw, ih = text_size(draw, "K", f_init)
-    draw.text((ax - iw / 2, ay - ih / 2 - 6), "K", font=f_init,
-              fill=GOLD_BRIGHT)
-    f_label = font(FONT_BOLD, 20)
-    draw.text((228, 202), "NAME", font=f_label, fill=GOLD)
-    f_name = font(FONT_BOLD, 58)
-    draw.text((228, 226), "kalamaenaja", font=f_name, fill=WHITE)
-    draw.text((228, 292), "PASS", font=f_label, fill=GOLD)
-    f_pass = font(FONT_BOLD, 34)
-    draw.text((228, 314), "Prelude Pass  № 042", font=f_pass,
-              fill=GOLD_BRIGHT)
+    def footer(self):
+        d = self.draw
+        d.line([90, 946, SIDE - 90, 946], fill=PALETTE["gold_dim"], width=2)
+        draw_spaced_text(d, SIDE / 2, 962, "FIRST NOTE  ·  DETAIL PASSPORT",
+                         load_font("bold", 22), PALETTE["muted"], spacing=5)
 
-    # The stamp: the unmistakable subject, dead center, clear of the staff.
-    stamp = Image.new("RGBA", (440, 440), (0, 0, 0, 0))
-    sd = ImageDraw.Draw(stamp)
-    draw_seal(sd, stamp, 220, 220, 200)
-    stamp = stamp.rotate(-8, resample=Image.BICUBIC, expand=False)
-    base.alpha_composite(stamp, (292, 340))
-
-    # Melody staff.
-    f_mel = font(FONT_BOLD, 20)
-    draw.text((90, 796), "MELODY", font=f_mel, fill=GOLD)
-    f_melody = font(FONT_BOLD, 26)
-    draw.text((190, 792), "My 8-note melody", font=f_melody,
-              fill=WHITE)
-    notes = [("C", 0), ("E", 2), ("G", 4), ("A", 5),
-             ("G", 4), ("E", 2), ("D", 1), ("C", 0)]
-    draw_staff(draw, 90, W - 90, 836, 13, notes)
-
-    # Footer.
-    draw.line([90, 946, W - 90, 946], fill=GOLD_DIM, width=2)
-    f_foot = font(FONT_BOLD, 22)
-    draw_spaced(draw, W / 2, 962, "FIRST NOTE  ·  DETAIL PASSPORT",
-                f_foot, MUTED, spacing=5)
-
-    return base.convert("RGB")
+    def render(self):
+        self.frame()
+        self.header()
+        self.profile()
+        self.seal()
+        self.melody()
+        self.footer()
+        return self.base.convert("RGB")
 
 
 def main():
     out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, "entry.png")
-    img = build()
+    img = PassportCard().render()
     img.save(path, format="PNG", optimize=True)
     size = os.path.getsize(path)
     print(f"wrote {path} {img.size[0]}x{img.size[1]} {size} bytes")
